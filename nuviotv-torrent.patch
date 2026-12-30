@@ -47,10 +47,10 @@ index 0000000..ec69d56
 +    }
 +}
 diff --git i/iosApp/iosApp.xcodeproj/project.pbxproj w/iosApp/iosApp.xcodeproj/project.pbxproj
-index ac3871d..7541c07 100644
+index ac3871d..bfbde88 100644
 --- i/iosApp/iosApp.xcodeproj/project.pbxproj
 +++ w/iosApp/iosApp.xcodeproj/project.pbxproj
-@@ -952,6 +952,12 @@
+@@ -952,6 +952,13 @@
  					"$(inherited)",
  					"-framework",
  					SharedCore,
@@ -60,10 +60,11 @@ index ac3871d..7541c07 100644
 +					"-framework",
 +					Security,
 +					"-lresolv",
++					"-lc++",
  				);
  				PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.media.NuvioTV;
  				PRODUCT_NAME = "$(TARGET_NAME)";
-@@ -992,6 +998,12 @@
+@@ -992,6 +999,13 @@
  					"$(inherited)",
  					"-framework",
  					SharedCore,
@@ -73,6 +74,7 @@ index ac3871d..7541c07 100644
 +					"-framework",
 +					Security,
 +					"-lresolv",
++					"-lc++",
  				);
  				PRODUCT_BUNDLE_IDENTIFIER = com.nuvio.media.NuvioTV;
  				PRODUCT_NAME = "$(TARGET_NAME)";
