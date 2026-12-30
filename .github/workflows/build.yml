@@ -1,0 +1,115 @@
+name: Compilar NuvioTV con torrents
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore: ["*.md"]
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NUVIO_REPO: youngchris29-art/NuvioMobile
+  NUVIO_REF: b0461a7f7c3c1cea5c7fc8ea69b03cc2298ba122 # NuvioTV 0.3.0 beta 31
+  SCAFFOLDING_REF: ef913ece94f04e644a678af5080b0dbb242c17c3
+  TAGS: nosqlite,disable_libutp,nowebtorrent
+  GRADLE_OPTS: -Xmx4g -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=1g
+  KOTLIN_DAEMON_JVMARGS: -Xmx4g
+
+jobs:
+  motor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet -tags "$TAGS" ./...
+      - run: go test -tags "$TAGS" -run 'Sintel|Cache' -timeout 5m -v ./engine
+
+  app:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: motor }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.NUVIO_REPO }}", ref: "${{ env.NUVIO_REF }}", path: nuvio }
+      - uses: actions/checkout@v4
+        with: { repository: youngchris29-art/NuvioTV, ref: "${{ env.SCAFFOLDING_REF }}", path: scaffolding, sparse-checkout: scaffolding }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: motor/go.mod, cache-dependency-path: motor/go.sum }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: gradle-konan-${{ hashFiles('nuvio/gradle/libs.versions.toml', 'nuvio/gradle/wrapper/gradle-wrapper.properties') }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/io/github/dokar3
+          key: quickjs-tvos-${{ hashFiles('scaffolding/scaffolding/quickjs-kt-tvos.patch', 'scaffolding/scaffolding/build-quickjs-tvos.sh') }}
+
+      - name: Motor de torrents para tvOS
+        working-directory: motor
+        run: |
+          SDK=$(xcrun --sdk appletvos --show-sdk-path)
+          FLAGS="-target arm64-apple-tvos26.0 -isysroot $SDK"
+          mkdir -p ../nuvio/torrent
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$(xcrun --sdk appletvos -f clang)" \
+            CGO_CFLAGS="$FLAGS" CGO_LDFLAGS="$FLAGS" \
+            go build -tags "$TAGS" -buildmode=c-archive -trimpath -ldflags='-s -w' \
+            -o ../nuvio/torrent/libnuviotorrent.a .
+          otool -l ../nuvio/torrent/libnuviotorrent.a | grep -A3 LC_BUILD_VERSION | grep platform | sort | uniq -c
+
+      - name: Aplicar el cambio
+        working-directory: nuvio
+        run: |
+          git apply --check ../motor/nuviotv-torrent.patch
+          git apply ../motor/nuviotv-torrent.patch
+          git submodule update --init MPVKit
+          printf 'SUPABASE_URL=https://api.nuvio.tv\nSUPABASE_ANON_KEY=%s\nTMDB_API_KEY=%s\n' "$ANON" "$TMDB" > local.properties
+        env:
+          # Valor publico, documentado en el README de NuvioTV
+          ANON: sb_publishable_1Clq8rlTVACkdcZuqr6_AD__xUUC_EN
+          TMDB: ${{ secrets.TMDB_API_KEY }}
+
+      - name: quickjs-kt para tvOS
+        run: |
+          [ -d "$HOME/.m2/repository/io/github/dokar3/quickjs-kt/1.0.5-tvos" ] ||
+            bash scaffolding/scaffolding/build-quickjs-tvos.sh "$HOME/quickjs-kt-tvos"
+
+      - name: Codigo compartido (Kotlin)
+        working-directory: nuvio
+        run: ./gradlew :shared:linkReleaseFrameworkTvosArm64 --no-daemon
+
+      - name: Pruebas del cambio
+        working-directory: nuvio
+        run: ./gradlew :shared:jvmTest --tests '*LocalTorrentStreamTest' --no-daemon
+
+      - name: App de Apple TV
+        working-directory: nuvio
+        run: |
+          set -o pipefail
+          xcodebuild build -project iosApp/iosApp.xcodeproj -scheme NuvioTV -configuration Release \
+            -destination "generic/platform=tvOS" -derivedDataPath build/tv \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO | tee build.log | grep -E 'error:|warning: .*torrent|BUILD|ld:' || { tail -80 build.log; exit 1; }
+
+      - name: IPA sin firmar
+        run: |
+          APP=nuvio/build/tv/Build/Products/Release-appletvos/NuvioTV.app
+          rm -rf "$APP/PlugIns" # la extension necesita permisos que la firma gratuita no da
+          nm "$APP/NuvioTV" 2>/dev/null | grep -c NuvioTorrentEnsure || true
+          mkdir -p Payload && cp -R "$APP" Payload/ && zip -qry NuvioTV-torrent.ipa Payload
+          shasum -a 256 NuvioTV-torrent.ipa
+      - uses: actions/upload-artifact@v4
+        with: { name: NuvioTV-torrent, path: NuvioTV-torrent.ipa, if-no-files-found: error }
