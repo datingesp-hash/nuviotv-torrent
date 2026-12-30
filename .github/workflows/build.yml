@@ -39,6 +39,8 @@ jobs:
       TMDB_API_KEY: ci-not-a-real-key
       SIMKL_CLIENT_ID: ci-not-a-real-client-id
       INTRODB_API_URL: https://introdb.invalid
+      TRAKT_CLIENT_ID: ci-not-a-real-client-id
+      TRAKT_CLIENT_SECRET: ci-not-a-real-secret
     steps:
       - uses: actions/checkout@v4
         with: { path: motor }
@@ -53,8 +55,10 @@ jobs:
           ./gradlew :shared:jvmTest --tests '*features.streams*' --tests '*features.details*' --no-daemon
 
   app:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer # la misma version que usa NuvioTV
     steps:
       - uses: actions/checkout@v4
         with: { path: motor }
@@ -84,13 +88,19 @@ jobs:
         working-directory: motor
         run: |
           SDK=$(xcrun --sdk appletvos --show-sdk-path)
-          FLAGS="-target arm64-apple-tvos26.0 -isysroot $SDK"
+          TV="$(xcrun --sdk appletvos -f clang) -target arm64-apple-tvos26.0 -isysroot $SDK"
+          LIB=../nuvio/torrent/libnuviotorrent.a
           mkdir -p ../nuvio/torrent
-          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$(xcrun --sdk appletvos -f clang)" \
-            CGO_CFLAGS="$FLAGS" CGO_LDFLAGS="$FLAGS" \
-            go build -tags "$TAGS" -buildmode=c-archive -trimpath -ldflags='-s -w' \
-            -o ../nuvio/torrent/libnuviotorrent.a .
-          otool -l ../nuvio/torrent/libnuviotorrent.a | grep -A3 LC_BUILD_VERSION | grep platform | sort | uniq -c
+          CGO_ENABLED=1 GOOS=ios GOARCH=arm64 CC="$TV" CXX="$TV" \
+            go build -tags "$TAGS" -buildmode=c-archive -trimpath -ldflags='-s -w' -o $LIB .
+          otool -l $LIB | grep -A3 LC_BUILD_VERSION | grep platform | sort | uniq -c
+          if otool -l $LIB | grep -A3 LC_BUILD_VERSION | grep platform | grep -qv 'platform 3$'; then
+            echo "hay piezas que no son de tvOS"; exit 1
+          fi
+          # Enlace minimo: detecta enseguida simbolos que tvOS no tiene
+          echo 'int NuvioTorrentEnsure(char*); int main(void){return NuvioTorrentEnsure("/tmp");}' > /tmp/m.c
+          $TV /tmp/m.c $LIB -framework CoreFoundation -framework Security -lresolv -o /tmp/m
+          otool -l /tmp/m | grep -A3 LC_BUILD_VERSION
 
       - name: Aplicar el cambio
         working-directory: nuvio
@@ -109,10 +119,24 @@ jobs:
           [ -d "$HOME/.m2/repository/io/github/dokar3/quickjs-kt/1.0.5-tvos" ] ||
             bash scaffolding/scaffolding/build-quickjs-tvos.sh "$HOME/quickjs-kt-tvos"
 
+      - uses: actions/cache/restore@v4
+        id: shared
+        with:
+          path: |
+            nuvio/shared/build
+            nuvio/.gradle
+          key: shared-${{ env.NUVIO_REF }}-${{ hashFiles('motor/nuviotv-torrent.patch') }}
       - name: Codigo compartido (Kotlin)
         working-directory: nuvio
         run: ./gradlew :shared:linkReleaseFrameworkTvosArm64 --no-daemon
 
+      - uses: actions/cache/save@v4
+        if: steps.shared.outputs.cache-hit != 'true'
+        with:
+          path: |
+            nuvio/shared/build
+            nuvio/.gradle
+          key: ${{ steps.shared.outputs.cache-primary-key }}
       - uses: actions/cache/save@v4
         if: steps.quickjs.outputs.cache-hit != 'true'
         with:
