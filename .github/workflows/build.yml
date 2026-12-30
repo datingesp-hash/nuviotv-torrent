@@ -32,6 +32,26 @@ jobs:
       - run: go vet -tags "$TAGS" ./...
       - run: go test -tags "$TAGS" -run 'Sintel|Cache' -timeout 5m -v ./engine
 
+  cambio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: # valores de relleno, como en las pruebas de NuvioTV
+      TMDB_API_KEY: ci-not-a-real-key
+      SIMKL_CLIENT_ID: ci-not-a-real-client-id
+      INTRODB_API_URL: https://introdb.invalid
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: motor }
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.NUVIO_REPO }}", ref: "${{ env.NUVIO_REF }}", path: nuvio }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+      - uses: gradle/actions/setup-gradle@v4
+      - working-directory: nuvio
+        run: |
+          git apply ../motor/nuviotv-torrent.patch
+          ./gradlew :shared:jvmTest --tests '*features.streams*' --tests '*features.details*' --no-daemon
+
   app:
     runs-on: macos-26
     timeout-minutes: 120
@@ -46,14 +66,16 @@ jobs:
         with: { go-version-file: motor/go.mod, cache-dependency-path: motor/go.sum }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: gradle
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
             ~/.konan
           key: gradle-konan-${{ hashFiles('nuvio/gradle/libs.versions.toml', 'nuvio/gradle/wrapper/gradle-wrapper.properties') }}
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: quickjs
         with:
           path: ~/.m2/repository/io/github/dokar3
           key: quickjs-tvos-${{ hashFiles('scaffolding/scaffolding/quickjs-kt-tvos.patch', 'scaffolding/scaffolding/build-quickjs-tvos.sh') }}
@@ -91,9 +113,19 @@ jobs:
         working-directory: nuvio
         run: ./gradlew :shared:linkReleaseFrameworkTvosArm64 --no-daemon
 
-      - name: Pruebas del cambio
-        working-directory: nuvio
-        run: ./gradlew :shared:jvmTest --tests '*LocalTorrentStreamTest' --no-daemon
+      - uses: actions/cache/save@v4
+        if: steps.quickjs.outputs.cache-hit != 'true'
+        with:
+          path: ~/.m2/repository/io/github/dokar3
+          key: ${{ steps.quickjs.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.gradle.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
 
       - name: App de Apple TV
         working-directory: nuvio
