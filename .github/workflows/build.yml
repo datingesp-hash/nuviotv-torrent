@@ -52,7 +52,7 @@ jobs:
       - working-directory: nuvio
         run: |
           git apply ../motor/nuviotv-torrent.patch
-          ./gradlew :shared:jvmTest --tests '*features.streams*' --tests '*features.details*' --no-daemon
+          ./gradlew :shared:jvmTest --tests '*features.streams*' --tests '*features.details*' --tests '*features.tmdb*' --no-daemon
 
   app:
     runs-on: xcode-27
@@ -125,7 +125,7 @@ jobs:
           path: |
             nuvio/shared/build
             nuvio/.gradle
-          key: shared-${{ env.NUVIO_REF }}-${{ hashFiles('motor/nuviotv-torrent.patch') }}
+          key: shared-${{ env.NUVIO_REF }}-${{ hashFiles('nuvio/shared/src/**') }}
       - name: Codigo compartido (Kotlin)
         working-directory: nuvio
         run: ./gradlew :shared:linkReleaseFrameworkTvosArm64 --no-daemon

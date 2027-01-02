@@ -1,3 +1,275 @@
+diff --git i/iosApp/NuvioTV/DesignSystem/LocalizedCardStore.swift w/iosApp/NuvioTV/DesignSystem/LocalizedCardStore.swift
+new file mode 100644
+index 0000000..59827fc
+--- /dev/null
++++ w/iosApp/NuvioTV/DesignSystem/LocalizedCardStore.swift
+@@ -0,0 +1,196 @@
++import SwiftUI
++import SharedCore
++
++/// The localized name and poster of one catalog title, in the user's TMDB Metadata Language.
++/// A nil field means TMDB has nothing in that language: the add-on's own value stays.
++struct LocalizedCardCopy: Codable, Equatable {
++    let title: String?
++    let poster: String?
++    let savedAt: Date
++}
++
++/// Catalog rows and grids draw whatever language the add-on sends. This store asks TMDB for each
++/// card's name and poster as the card appears, a few at a time, and remembers the answers on disk so
++/// the next launch draws them from the first frame. Inactive with TMDB off or an English language.
++final class LocalizedCardStore {
++    static let shared = LocalizedCardStore()
++
++    nonisolated static let maxInFlight = 6
++    nonisolated static let maxEntries = 3000
++    nonisolated static let lifetime: TimeInterval = 14 * 24 * 3600
++    nonisolated static let retryCooldown: TimeInterval = 60
++
++    private var entries: [String: LocalizedCardCopy]
++    private var missedAt: [String: Date] = [:]
++    private var running: [String: Task<LocalizedCardCopy?, Never>] = [:]
++    private var inFlight = 0
++    private var waiters: [(id: UUID, resume: CheckedContinuation<Bool, Never>)] = []
++    private var saveTask: Task<Void, Never>?
++
++    private static let fileURL = FileManager.default
++        .urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("localized-cards.json")
++
++    private init() {
++        let now = Date()
++        let saved = (try? Data(contentsOf: Self.fileURL))
++            .flatMap { try? JSONDecoder().decode([String: LocalizedCardCopy].self, from: $0) } ?? [:]
++        entries = saved.filter { now.timeIntervalSince($0.value.savedAt) < Self.lifetime }
++    }
++
++    /// Whether TMDB text and artwork should win over an add-on's: TMDB on, language not English.
++    nonisolated static func isActive(_ settings: TmdbSettings) -> Bool {
++        settings.enabled && !settings.language.lowercased().hasPrefix("en")
++    }
++
++    /// nil when this title never gets a lookup (feature inactive, folder tile, blank id).
++    func key(type: String, id: String) -> String? {
++        let settings = TmdbSettingsRepository.shared.snapshot()
++        guard Self.isActive(settings),
++              StageLocalizedCopyStore.isEligible(type: type, id: id, enabled: true, useBasicInfo: true) else { return nil }
++        return "\(type)|\(id)|\(settings.language)|\(settings.useBasicInfo)|\(settings.useArtwork)"
++    }
++
++    func cached(_ key: String?) -> LocalizedCardCopy? { key.flatMap { entries[$0] } }
++
++    /// The localized name already known for a title, if any.
++    func title(type: String, id: String) -> String? { cached(key(type: type, id: id))?.title }
++
++    /// Called from a card's `.task`: a card that scrolls away before its turn gives up its place.
++    func load(type: String, id: String, key: String) async -> LocalizedCardCopy? {
++        if let hit = entries[key] { return hit }
++        if let task = running[key] { return await task.value }
++        if let missed = missedAt[key], Date().timeIntervalSince(missed) < Self.retryCooldown { return nil }
++        guard await acquire() else { return nil }
++        if let hit = entries[key] { release(); return hit }
++        if let task = running[key] { release(); return await task.value }
++        let task = Task { await self.fetch(type: type, id: id, key: key) }
++        running[key] = task
++        let copy = await task.value
++        running[key] = nil
++        release()
++        return copy
++    }
++
++    private func fetch(type: String, id: String, key: String) async -> LocalizedCardCopy? {
++        let settings = TmdbSettingsRepository.shared.snapshot()
++        let preview: TmdbPreviewEnrichment? = await withCheckedContinuation { done in
++            // The checked twin: an unchecked suspend export aborts the process on a failure.
++            TmdbMetadataService.shared.fetchPreviewEnrichmentChecked(type: type, id: id, settings: settings) { result, _ in
++                done.resume(returning: result)
++            }
++        }
++        guard let preview else {
++            missedAt = missedAt.filter { Date().timeIntervalSince($0.value) < Self.retryCooldown }
++            missedAt[key] = Date()
++            return nil
++        }
++        let copy = LocalizedCardCopy(title: settings.useBasicInfo ? StageCopy.nonBlank(preview.localizedTitle) : nil,
++                                     poster: settings.useArtwork ? StageCopy.nonBlank(preview.poster) : nil,
++                                     savedAt: Date())
++        if entries.count >= Self.maxEntries {
++            let oldest = entries.sorted { $0.value.savedAt < $1.value.savedAt }.prefix(Self.maxEntries / 4)
++            for entry in oldest { entries[entry.key] = nil }
++        }
++        entries[key] = copy
++        scheduleSave()
++        return copy
++    }
++
++    // MARK: - Turns
++
++    private func acquire() async -> Bool {
++        guard !Task.isCancelled else { return false }
++        if inFlight < Self.maxInFlight {
++            inFlight += 1
++            return true
++        }
++        let id = UUID()
++        return await withTaskCancellationHandler {
++            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
++                if Task.isCancelled {
++                    continuation.resume(returning: false)
++                } else {
++                    waiters.append((id: id, resume: continuation))
++                }
++            }
++        } onCancel: {
++            Task { @MainActor in self.abandon(id) }
++        }
++    }
++
++    private func abandon(_ id: UUID) {
++        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
++        waiters.remove(at: index).resume.resume(returning: false)
++    }
++
++    /// Hands the turn to the next waiting card, or frees it.
++    private func release() {
++        if waiters.isEmpty {
++            inFlight -= 1
++        } else {
++            waiters.removeFirst().resume.resume(returning: true)
++        }
++    }
++
++    private func scheduleSave() {
++        guard saveTask == nil else { return }
++        saveTask = Task {
++            try? await Task.sleep(nanoseconds: 5_000_000_000)
++            let snapshot = entries
++            saveTask = nil
++            if let data = try? JSONEncoder().encode(snapshot) {
++                try? data.write(to: Self.fileURL, options: .atomic)
++            }
++        }
++    }
++}
++
++/// Draws a card with its localized name and poster: what is known on the first frame, the rest when
++/// TMDB answers. `content` receives (name, poster, fallback poster).
++struct LocalizedCard<Content: View>: View {
++    let type: String
++    let id: String
++    let name: String
++    var poster: String? = nil
++    var fallback: String? = nil
++    /// The user's own poster service already drew this poster: keep it.
++    var keepsPoster: Bool = false
++    @ViewBuilder let content: (String, String?, String?) -> Content
++
++    private struct Loaded {
++        let key: String
++        let copy: LocalizedCardCopy
++    }
++    @State private var loaded: Loaded?
++
++    init(type: String, id: String, name: String, poster: String? = nil, fallback: String? = nil,
++         keepsPoster: Bool = false, @ViewBuilder content: @escaping (String, String?, String?) -> Content) {
++        self.type = type
++        self.id = id
++        self.name = name
++        self.poster = poster
++        self.fallback = fallback
++        self.keepsPoster = keepsPoster
++        self.content = content
++    }
++
++    init(_ item: MetaPreview, @ViewBuilder content: @escaping (String, String?, String?) -> Content) {
++        self.init(type: item.type, id: item.id, name: item.name, poster: item.poster,
++                  fallback: item.rawPosterUrl, keepsPoster: item.customPosterApplied, content: content)
++    }
++
++    var body: some View {
++        let key = LocalizedCardStore.shared.key(type: type, id: id)
++        let copy = loaded.flatMap { $0.key == key ? $0.copy : nil } ?? LocalizedCardStore.shared.cached(key)
++        let localizedPoster = keepsPoster ? nil : copy?.poster
++        content(copy?.title ?? name,
++                localizedPoster ?? poster,
++                localizedPoster == nil ? fallback : (fallback ?? poster))
++            .task(id: key) {
++                guard let key, LocalizedCardStore.shared.cached(key) == nil,
++                      let copy = await LocalizedCardStore.shared.load(type: type, id: id, key: key),
++                      !Task.isCancelled else { return }
++                loaded = Loaded(key: key, copy: copy)
++            }
++    }
++}
+diff --git i/iosApp/NuvioTV/DesignSystem/SagaCard.swift w/iosApp/NuvioTV/DesignSystem/SagaCard.swift
+index 9f4787a..e16a2c7 100644
+--- i/iosApp/NuvioTV/DesignSystem/SagaCard.swift
++++ w/iosApp/NuvioTV/DesignSystem/SagaCard.swift
+@@ -76,6 +76,7 @@ struct SagaCard: View {
+     /// card's own TMDB lookup found (nil until resolved, and nil forever if the lookup found
+     /// nothing) — see `TitleLogoStore`.
+     private var resolvedLogoURL: String? {
++        if TitleLogoStore.shared.decidesLogo(for: item) { return logoStore.logoURL(for: item) }
+         let own: String? = item.logo
+         if let own, !own.isEmpty { return own }
+         return logoStore.logoURL(for: item)
+diff --git i/iosApp/NuvioTV/DesignSystem/StageLocalizedCopyStore.swift w/iosApp/NuvioTV/DesignSystem/StageLocalizedCopyStore.swift
+index 86152bb..cf67374 100644
+--- i/iosApp/NuvioTV/DesignSystem/StageLocalizedCopyStore.swift
++++ w/iosApp/NuvioTV/DesignSystem/StageLocalizedCopyStore.swift
+@@ -238,7 +238,9 @@ final class StageLocalizedCopyStore {
+             return Self.applying(copy, to: item, mode: .commit)
+         }
+         request(type: item.type, id: item.id, key: key, priority: true)
+-        return item
++        // The card under focus usually knows its localized name already.
++        guard let title = LocalizedCardStore.shared.title(type: item.type, id: item.id) else { return item }
++        return Self.applying(StageLocalizedCopy(title: title, overview: nil, genres: nil), to: item, mode: .commit)
+     }
+ 
+     /// The preview to adopt for a same-title re-report while `shown` is on screen (see
+diff --git i/iosApp/NuvioTV/DesignSystem/TitleLogoStore.swift w/iosApp/NuvioTV/DesignSystem/TitleLogoStore.swift
+index dea42cc..534bdf7 100644
+--- i/iosApp/NuvioTV/DesignSystem/TitleLogoStore.swift
++++ w/iosApp/NuvioTV/DesignSystem/TitleLogoStore.swift
+@@ -171,7 +171,29 @@ final class TitleLogoStore: ObservableObject {
+     /// this ahead of `logoPlan`/`requestLogoIfNeeded`, where an item may or may not be a
+     /// `MetaPreview` depending on the call site) can share one predicate.
+     nonisolated static func isLookupCandidate(_ logo: String?) -> Bool {
+-        logo?.isEmpty ?? true
++        (logo?.isEmpty ?? true) || localizedLogosActive
++    }
++
++    /// TMDB artwork on and a Metadata Language other than English: TMDB's logo wins over the
++    /// add-on's own, which is almost always English.
++    nonisolated static var localizedLogosActive: Bool {
++        let settings = TmdbSettingsRepository.shared.snapshot()
++        return settings.useArtwork && LocalizedCardStore.isActive(settings)
++    }
++
++    /// Scoped keys whose translated title has no logo in that language: drawn as text.
++    private var textTitleKeys: Set<String> = []
++
++    /// True when this store, not the add-on, has the say on the logo: a localized lookup is running,
++    /// found a logo, or found that text is better. False leaves the add-on's logo in place.
++    func decidesLogo(for item: MetaPreview) -> Bool {
++        guard Self.localizedLogosActive else { return false }
++        let key = Self.scopedKey(for: item, scope: Self.scopeToken(TmdbSettingsRepository.shared.snapshot()))
++        switch results[key] {
++        case .pending: return true
++        case .resolved(let url): return url != nil || textTitleKeys.contains(key)
++        case nil: return false
++        }
+     }
+ 
+     /// FEAT-42 crash fix (2026-09-12): pure decision for what `lookupOne`'s completion should do
+@@ -306,6 +328,7 @@ final class TitleLogoStore: ObservableObject {
+                     self.resumeWaiters(for: key, with: nil)
+                     return
+                 }
++                if enrichment?.prefersTextTitle == true { self.textTitleKeys.insert(key) }
+                 switch Self.completionOutcome(enrichment: enrichment, error: error) {
+                 case .failed:
+                     // A failed or cancelled lookup — do NOT latch `.resolved(nil)`, that would
 diff --git i/iosApp/NuvioTV/NuvioTVApp.swift w/iosApp/NuvioTV/NuvioTVApp.swift
 index 3690a0d..b606676 100644
 --- i/iosApp/NuvioTV/NuvioTVApp.swift
@@ -11,6 +283,239 @@ index 3690a0d..b606676 100644
          // BUG-74: attach the stream-diagnostics sink if the tester left the About toggle on. Inert
          // (sink stays nil) in every other case — see `StreamProbe`.
          StreamProbe.syncSink()
+diff --git i/iosApp/NuvioTV/Screens/BrowseComponents.swift w/iosApp/NuvioTV/Screens/BrowseComponents.swift
+index db5fa30..948a3dd 100644
+--- i/iosApp/NuvioTV/Screens/BrowseComponents.swift
++++ w/iosApp/NuvioTV/Screens/BrowseComponents.swift
+@@ -5949,8 +5949,10 @@ struct PosterCardView: View {
+     var watchBadge: PosterWatchBadge? = nil
+ 
+     var body: some View {
+-        PosterCard(title: item.name, imageURL: item.poster, fallbackImageURL: item.rawPosterUrl,
+-                   watchBadge: watchBadge, footnote: footnote)
++        LocalizedCard(item) { title, poster, fallback in
++            PosterCard(title: title, imageURL: poster, fallbackImageURL: fallback,
++                       watchBadge: watchBadge, footnote: footnote)
++        }
+     }
+ }
+ 
+diff --git i/iosApp/NuvioTV/Screens/CatalogGridView.swift w/iosApp/NuvioTV/Screens/CatalogGridView.swift
+index 1471363..98acf8c 100644
+--- i/iosApp/NuvioTV/Screens/CatalogGridView.swift
++++ w/iosApp/NuvioTV/Screens/CatalogGridView.swift
+@@ -41,7 +41,7 @@ struct CatalogGridView: View {
+                         LazyVGrid(columns: columns, spacing: Theme.Spacing.xl) {
+                             ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                                 NavigationLink(value: TitleRoute(preview: item)) {
+-                                    PosterCard(title: item.name, imageURL: item.poster, fallbackImageURL: item.rawPosterUrl)
++                                    LocalizedCard(item) { PosterCard(title: $0, imageURL: $1, fallbackImageURL: $2) }
+                                 }
+                                 .cardFocusButtonStyle()
+                                 .posterButtonShape()
+diff --git i/iosApp/NuvioTV/Screens/CollectionsUI.swift w/iosApp/NuvioTV/Screens/CollectionsUI.swift
+index b2ed832..9899d05 100644
+--- i/iosApp/NuvioTV/Screens/CollectionsUI.swift
++++ w/iosApp/NuvioTV/Screens/CollectionsUI.swift
+@@ -1994,7 +1994,7 @@ struct FolderDetailView: View {
+                 LazyVGrid(columns: columns, spacing: Theme.Spacing.xl) {
+                     ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+                         NavigationLink(value: TitleRoute(preview: item)) {
+-                            PosterCard(title: item.name, imageURL: item.poster, fallbackImageURL: item.rawPosterUrl)
++                            LocalizedCard(item) { PosterCard(title: $0, imageURL: $1, fallbackImageURL: $2) }
+                         }
+                         .cardFocusButtonStyle()
+                         .posterButtonShape()
+diff --git i/iosApp/NuvioTV/Screens/DetailView.swift w/iosApp/NuvioTV/Screens/DetailView.swift
+index c3864a7..17bd7c5 100644
+--- i/iosApp/NuvioTV/Screens/DetailView.swift
++++ w/iosApp/NuvioTV/Screens/DetailView.swift
+@@ -1885,7 +1885,12 @@ struct DetailView: View {
+     private var overview: String? { model.meta?.description_ ?? preview.description_ }
+     private var genres: [String] { model.meta?.genres ?? preview.genres }
+     private var backgroundUrl: String? { model.meta?.background ?? preview.banner ?? preview.poster }
+-    private var logoUrl: String? { model.meta?.logo ?? preview.logo }
++    private var logoUrl: String? {
++        if let logo = model.meta?.logo { return logo }
++        // A translated title without a logo in that language shows as text, not the add-on's logo.
++        if TitleLogoStore.shared.decidesLogo(for: preview) { return TitleLogoStore.shared.logoURL(for: preview) }
++        return TitleLogoStore.localizedLogosActive && model.meta != nil ? nil : preview.logo
++    }
+     /// Poster art for the right-hand backdrop layer — independent of `backgroundUrl`'s
+     /// banner/backdrop preference (tester ask: mirror mobile's "poster stays on the right" layout).
+     private var posterUrl: String? { model.meta?.poster ?? preview.poster }
+diff --git i/iosApp/NuvioTV/Screens/Discover/DiscoverGridPage.swift w/iosApp/NuvioTV/Screens/Discover/DiscoverGridPage.swift
+index 8b215df..4f4f98f 100644
+--- i/iosApp/NuvioTV/Screens/Discover/DiscoverGridPage.swift
++++ w/iosApp/NuvioTV/Screens/Discover/DiscoverGridPage.swift
+@@ -203,7 +203,7 @@ struct DiscoverGridPage: View {
+                 ForEach(Array(model.items.enumerated()), id: \.element.discoverTileKey) { index, item in
+                     let key = Self.tileKey(item)
+                     NavigationLink(value: TitleRoute(preview: item)) {
+-                        PosterCard(title: item.name, imageURL: item.poster, fallbackImageURL: item.rawPosterUrl)
++                        LocalizedCard(item) { PosterCard(title: $0, imageURL: $1, fallbackImageURL: $2) }
+                     }
+                     .cardFocusButtonStyle()
+                     .posterButtonShape()
+diff --git i/iosApp/NuvioTV/Screens/HomeView.swift w/iosApp/NuvioTV/Screens/HomeView.swift
+index 8939767..226458d 100644
+--- i/iosApp/NuvioTV/Screens/HomeView.swift
++++ w/iosApp/NuvioTV/Screens/HomeView.swift
+@@ -4491,11 +4491,14 @@ final class HeroArtResolver: ObservableObject {
+         // plan can only resolve through the store — a UI-test-only override, never live in a
+         // release build.
+         let storeOnly = HeroArtResolver.heroLogoStoreOnly
++        // Localized logos: ask TMDB before drawing the add-on's (usually English) logo.
++        if !isFolder, TitleLogoStore.localizedLogosActive { TitleLogoStore.shared.lookupIfNeeded([target]) }
++        let storeDecidesLogo = !isFolder && TitleLogoStore.shared.decidesLogo(for: target)
+         let plan = HeroArtResolver.logoPlan(
+-            addonLogo: storeOnly ? nil : target.logo, id: target.id, isFolder: isFolder,
++            addonLogo: storeOnly || storeDecidesLogo ? nil : target.logo, id: target.id, isFolder: isFolder,
+             storeURL: TitleLogoStore.shared.logoURL(for: target),
+             storePending: TitleLogoStore.shared.isLookupPending(for: target),
+-            allowMetahub: !storeOnly
++            allowMetahub: !storeOnly && !storeDecidesLogo
+         )
+         // The origin this presentation will log/commit IF a logo bitmap actually ends up
+         // resolved — `.pending` always implies a `TitleLogoStore`/TMDB answer by construction (see
+@@ -5672,13 +5675,15 @@ struct ContinueWatchingRow: View {
+                         ForEach(entries, id: \.videoId) { entry in
+                             let custom = customImageURL(entry)
+                             Button { select(entry) } label: {
+-                                LandscapeCard(
+-                                    title: entry.title,
+-                                    imageURL: custom ?? imageURL(entry),
+-                                    fallbackImageURL: custom == nil ? nil : imageURL(entry),
+-                                    progress: fraction(entry),
+-                                    overlayLeading: episodeCode(entry)
+-                                )
++                                LocalizedCard(type: entry.parentMetaType, id: entry.parentMetaId, name: entry.title) { title, _, _ in
++                                    LandscapeCard(
++                                        title: title,
++                                        imageURL: custom ?? imageURL(entry),
++                                        fallbackImageURL: custom == nil ? nil : imageURL(entry),
++                                        progress: fraction(entry),
++                                        overlayLeading: episodeCode(entry)
++                                    )
++                                }
+                                 // Drawn over the artwork's top-right corner: an overlay never
+                                 // affects the card's layout size or focus behaviour.
+                                 .overlay(alignment: .topTrailing) {
+@@ -7324,7 +7329,10 @@ func isCollectionHero(_ item: MetaPreview) -> Bool {
+ /// the same CDN Cinemeta's own full meta points at. A miss there just 404s and `HeroLogo`
+ /// shows its text wordmark, so the synthesized URL is strictly additive (BUG-17).
+ func heroLogoURL(for item: MetaPreview) -> URL? {
+-    heroLogoURL(logo: item.logo, id: item.id)
++    if TitleLogoStore.shared.decidesLogo(for: item) {
++        return TitleLogoStore.shared.logoURL(for: item).flatMap(URL.init(string:))
++    }
++    return heroLogoURL(logo: item.logo, id: item.id)
+ }
+ 
+ /// Same chain for a Continue Watching entry, so the CW row's prefetch warms the logo the hero will
+diff --git i/iosApp/NuvioTV/Screens/InlineTrailerCard.swift w/iosApp/NuvioTV/Screens/InlineTrailerCard.swift
+index cecaf5b..6c398d4 100644
+--- i/iosApp/NuvioTV/Screens/InlineTrailerCard.swift
++++ w/iosApp/NuvioTV/Screens/InlineTrailerCard.swift
+@@ -2437,15 +2437,17 @@ struct InlineTrailerCard: View {
+             // BUG-162: the row's RESTING card size (`PosterStyle.cardWidth`/`cardHeight`): 360×203
+             // under the global Landscape Posters toggle, the folder-tile size on a shape row (D16;
+             // the tile above grows past it at `.wide`, this card stays at rest and fades under it).
+-            LandscapeCard(
+-                title: item.name,
+-                imageURL: Self.landscapeArtworkURL(item),
+-                width: posterStyle.cardWidth,
+-                height: posterStyle.cardHeight,
+-                depthSurface: .posters,
+-                footnote: footnote,
+-                watchBadge: watchBadge
+-            )
++            LocalizedCard(item) { title, _, _ in
++                LandscapeCard(
++                    title: title,
++                    imageURL: Self.landscapeArtworkURL(item),
++                    width: posterStyle.cardWidth,
++                    height: posterStyle.cardHeight,
++                    depthSurface: .posters,
++                    footnote: footnote,
++                    watchBadge: watchBadge
++                )
++            }
+         } else {
+             PosterCardView(item: item, footnote: footnote, watchBadge: watchBadge)
+         }
+@@ -2565,7 +2567,7 @@ struct InlineTrailerCard: View {
+                                                cornerRadius: posterStyle.cornerRadius))
+ 
+             if showsOverlayTitle {
+-                Text(item.name)
++                Text(LocalizedCardStore.shared.title(type: item.type, id: item.id) ?? item.name)
+                     .font(Theme.Font.cardTitle)
+                     .foregroundStyle(Theme.Palette.textPrimary)
+                     .lineLimit(1)
+@@ -2950,7 +2952,7 @@ struct InlineTrailerTitleOverlay: View {
+                         )
+                         .shadow(color: .black.opacity(0.5), radius: 6, y: 2)
+                 } else {
+-                    Text(item.name)
++                    Text(LocalizedCardStore.shared.title(type: item.type, id: item.id) ?? item.name)
+                         .font(Theme.Font.sectionTitle)
+                         .foregroundStyle(Theme.Palette.textPrimary)
+                         .lineLimit(2)
+diff --git i/iosApp/NuvioTV/Screens/LibraryView.swift w/iosApp/NuvioTV/Screens/LibraryView.swift
+index 035794f..b5cb2a2 100644
+--- i/iosApp/NuvioTV/Screens/LibraryView.swift
++++ w/iosApp/NuvioTV/Screens/LibraryView.swift
+@@ -272,12 +272,14 @@ struct LibraryView: View {
+         LazyVGrid(columns: columns, spacing: Theme.Spacing.xl) {
+             ForEach(model.entries) { entry in
+                 NavigationLink(value: TitleRoute(preview: entry.item.toMetaPreview())) {
+-                    PosterCard(
+-                        title: entry.item.name,
+-                        imageURL: entry.item.poster,
+-                        fallbackImageURL: entry.item.rawPosterUrl,
+-                        watchBadge: PosterWatchBadge(isWatched: entry.state.isWatched, progress: entry.state.progress)
+-                    )
++                    LocalizedCard(entry.item.toMetaPreview()) { title, poster, fallback in
++                        PosterCard(
++                            title: title,
++                            imageURL: poster,
++                            fallbackImageURL: fallback,
++                            watchBadge: PosterWatchBadge(isWatched: entry.state.isWatched, progress: entry.state.progress)
++                        )
++                    }
+                 }
+                 .cardFocusButtonStyle()
+                 .posterButtonShape()
+diff --git i/iosApp/NuvioTV/Screens/Search/SearchResultViews.swift w/iosApp/NuvioTV/Screens/Search/SearchResultViews.swift
+index 612407f..2424dad 100644
+--- i/iosApp/NuvioTV/Screens/Search/SearchResultViews.swift
++++ w/iosApp/NuvioTV/Screens/Search/SearchResultViews.swift
+@@ -72,15 +72,16 @@ struct SearchTopResultCard: View {
+                 .foregroundStyle(Theme.Palette.textPrimary)
+             NavigationLink(value: TitleRoute(preview: item)) {
+                 HStack(alignment: .center, spacing: Theme.Spacing.xl) {
+-                    PosterCard(title: item.name,
+-                               imageURL: item.poster,
+-                               fallbackImageURL: item.rawPosterUrl,
+-                               showTitle: false)
++                    LocalizedCard(item) {
++                        PosterCard(title: $0, imageURL: $1, fallbackImageURL: $2, showTitle: false)
++                    }
+                     VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+-                        Text(item.name)
+-                            .font(Theme.Font.sectionTitle)
+-                            .foregroundStyle(Theme.Palette.textPrimary)
+-                            .lineLimit(2)
++                        LocalizedCard(item) { title, _, _ in
++                            Text(title)
++                                .font(Theme.Font.sectionTitle)
++                                .foregroundStyle(Theme.Palette.textPrimary)
++                                .lineLimit(2)
++                        }
+                         if let meta = Self.metaLine(item) {
+                             Text(verbatim: meta)
+                                 .font(Theme.Font.meta)
 diff --git i/iosApp/NuvioTV/TorrentEngine.swift w/iosApp/NuvioTV/TorrentEngine.swift
 new file mode 100644
 index 0000000..ec69d56
@@ -171,6 +676,154 @@ index b134e76..f45c015 100644
          }
      }
  
+diff --git i/shared/src/commonMain/kotlin/com/nuvio/app/features/tmdb/TmdbMetadataService.kt w/shared/src/commonMain/kotlin/com/nuvio/app/features/tmdb/TmdbMetadataService.kt
+index cc80605..63ea627 100644
+--- i/shared/src/commonMain/kotlin/com/nuvio/app/features/tmdb/TmdbMetadataService.kt
++++ w/shared/src/commonMain/kotlin/com/nuvio/app/features/tmdb/TmdbMetadataService.kt
+@@ -831,7 +831,7 @@ object TmdbMetadataService {
+             updated = updated.copy(
+                 background = enrichment.backdrop ?: updated.background,
+                 poster = enrichment.poster ?: updated.poster,
+-                logo = enrichment.logo ?: updated.logo,
++                logo = enrichment.logo ?: updated.logo.takeUnless { enrichment.prefersTextTitle },
+             )
+         }
+ 
+@@ -999,13 +999,27 @@ object TmdbMetadataService {
+ 
+             if (details == null) return@withContext null
+ 
++            val localizedTitle = listOf(details.title, details.name)
++                .firstNotNullOfOrNull { it?.trim()?.takeIf(String::isNotBlank) }
++            val logos = images?.logos.orEmpty()
++            val prefersTextTitle = prefersTextOverLogo(
++                language = normalizedLanguage,
++                localizedTitle = localizedTitle,
++                originalTitle = details.originalTitle ?: details.originalName,
++                logoLanguages = logos.map { it.iso6391 },
++            )
+             val preview = TmdbPreviewEnrichment(
+-                localizedTitle = listOf(details.title, details.name)
+-                    .firstNotNullOfOrNull { it?.trim()?.takeIf(String::isNotBlank) },
++                localizedTitle = localizedTitle,
+                 description = details.overview?.trim()?.takeIf(String::isNotBlank),
+                 genres = details.genres.mapNotNull { it.name?.trim()?.takeIf(String::isNotBlank) },
+-                logo = buildImageUrl(images?.logos.orEmpty().selectBestLocalizedImagePath(normalizedLanguage), "w500"),
++                logo = buildImageUrl(logos.selectBestLocalizedImagePath(normalizedLanguage), "w500")
++                    .takeUnless { prefersTextTitle },
+                 backdrop = buildImageUrl(details.backdropPath, "w1280"),
++                poster = buildImageUrl(
++                    images?.posters.orEmpty().inLanguage(normalizedLanguage).selectBestLocalizedImagePath(normalizedLanguage),
++                    TmdbImageSizes.POSTER,
++                ),
++                prefersTextTitle = prefersTextTitle,
+             )
+             cacheMutex.withLock { previewCache[cacheKey] = preview }
+             preview.takeIf { it.hasContent() }
+@@ -1167,12 +1181,24 @@ object TmdbMetadataService {
+         )
+         val lastAirDate = details.lastAirDate?.trim()?.takeIf(String::isNotBlank)
+             ?.takeIf { mediaType == "tv" }
++        val prefersTextTitle = prefersTextOverLogo(
++            language = normalizedLanguage,
++            localizedTitle = localizedTitle,
++            originalTitle = details.originalTitle ?: details.originalName,
++            logoLanguages = images?.logos.orEmpty().map { it.iso6391 },
++        )
+         val enrichment = TmdbEnrichment(
++            prefersTextTitle = prefersTextTitle,
++            localizedPoster = buildImageUrl(
++                images?.posters.orEmpty().inLanguage(normalizedLanguage).selectBestLocalizedImagePath(normalizedLanguage),
++                TmdbImageSizes.POSTER,
++            ),
+             localizedTitle = localizedTitle,
+             description = description,
+             genres = genres,
+             backdrop = buildImageUrl(details.backdropPath, "w1280"),
+-            logo = buildImageUrl(images?.logos.orEmpty().selectBestLocalizedImagePath(normalizedLanguage), "w500"),
++            logo = buildImageUrl(images?.logos.orEmpty().selectBestLocalizedImagePath(normalizedLanguage), "w500")
++                .takeUnless { prefersTextTitle },
+             poster = buildImageUrl(details.posterPath, TmdbImageSizes.POSTER),
+             people = people,
+             director = directors,
+@@ -1728,6 +1754,10 @@ data class TmdbEnrichment(
+     val creators: List<MetaCrewMember> = emptyList(),
+     /** C10: ordered, capped key crew (see `buildMetaCrew`). */
+     val crew: List<MetaCrewMember> = emptyList(),
++    /** See [prefersTextOverLogo]. */
++    val prefersTextTitle: Boolean = false,
++    /** The poster in the Metadata Language itself, null when TMDB has none. */
++    val localizedPoster: String? = null,
+ ) {
+     fun hasContent(): Boolean =
+         localizedTitle != null ||
+@@ -1762,7 +1792,19 @@ data class TmdbPreviewEnrichment(
+     val genres: List<String>,
+     val logo: String?,
+     val backdrop: String?,
++    /** The poster in the Metadata Language itself, null when TMDB has none. */
++    val poster: String?,
++    /** See [prefersTextOverLogo]. */
++    val prefersTextTitle: Boolean,
+ ) {
++    constructor(
++        localizedTitle: String?,
++        description: String?,
++        genres: List<String>,
++        logo: String?,
++        backdrop: String?,
++    ) : this(localizedTitle, description, genres, logo, backdrop, null, false)
++
+     fun hasContent(): Boolean =
+         localizedTitle != null || description != null || genres.isNotEmpty() || logo != null || backdrop != null
+ }
+@@ -1773,8 +1815,29 @@ private fun TmdbEnrichment.toPreviewEnrichment(): TmdbPreviewEnrichment = TmdbPr
+     genres = genres,
+     logo = logo,
+     backdrop = backdrop,
++    poster = localizedPoster,
++    prefersTextTitle = prefersTextTitle,
+ )
+ 
++/**
++ * True when the title is translated but every available logo would spell another name: the localized
++ * name as text then beats a foreign logo. A title kept as is (same as the original) keeps any logo.
++ */
++internal fun prefersTextOverLogo(
++    language: String,
++    localizedTitle: String?,
++    originalTitle: String?,
++    logoLanguages: List<String?>,
++): Boolean {
++    val code = language.substringBefore("-").lowercase()
++    if (code == "en" || localizedTitle.isNullOrBlank() || originalTitle.isNullOrBlank()) return false
++    if (localizedTitle.trim().equals(originalTitle.trim(), ignoreCase = true)) return false
++    return logoLanguages.none { it == code }
++}
++
++private fun List<TmdbImage>.inLanguage(normalizedLanguage: String): List<TmdbImage> =
++    filter { it.iso6391 == normalizedLanguage.substringBefore("-") }
++
+ private data class EnrichmentPayload(
+     val ageRating: String?,
+     val moreLikeThis: List<MetaPreview>,
+@@ -2312,6 +2375,8 @@ private data class Quadruple<A, B, C, D>(
+ private data class TmdbDetailsResponse(
+     val title: String? = null,
+     val name: String? = null,
++    @SerialName("original_title") val originalTitle: String? = null,
++    @SerialName("original_name") val originalName: String? = null,
+     val overview: String? = null,
+     @SerialName("release_date") val releaseDate: String? = null,
+     @SerialName("first_air_date") val firstAirDate: String? = null,
+@@ -2505,6 +2570,7 @@ private data class TmdbCrewMember(
+ @Serializable
+ private data class TmdbImagesResponse(
+     val logos: List<TmdbImage> = emptyList(),
++    val posters: List<TmdbImage> = emptyList(),
+ )
+ 
+ @Serializable
 diff --git i/shared/src/commonTest/kotlin/com/nuvio/app/features/streams/LocalTorrentStreamTest.kt w/shared/src/commonTest/kotlin/com/nuvio/app/features/streams/LocalTorrentStreamTest.kt
 new file mode 100644
 index 0000000..000f421
@@ -216,5 +869,40 @@ index 0000000..000f421
 +        LocalTorrentEngine.enabled = true
 +        assertEquals("https://x.test/v.mp4", parse("""{"url":"https://x.test/v.mp4","infoHash":"$hash"}""").url)
 +        assertEquals("not-a-hash", parse("""{"infoHash":"not-a-hash"}""").infoHash)
++    }
++}
+diff --git i/shared/src/commonTest/kotlin/com/nuvio/app/features/tmdb/LocalizedLogoChoiceTest.kt w/shared/src/commonTest/kotlin/com/nuvio/app/features/tmdb/LocalizedLogoChoiceTest.kt
+new file mode 100644
+index 0000000..e9a5634
+--- /dev/null
++++ w/shared/src/commonTest/kotlin/com/nuvio/app/features/tmdb/LocalizedLogoChoiceTest.kt
+@@ -0,0 +1,29 @@
++package com.nuvio.app.features.tmdb
++
++import kotlin.test.Test
++import kotlin.test.assertFalse
++import kotlin.test.assertTrue
++
++class LocalizedLogoChoiceTest {
++    private fun text(language: String, title: String?, original: String?, vararg logos: String?) =
++        prefersTextOverLogo(language, title, original, logos.toList())
++
++    @Test
++    fun translatedTitleWithoutLocalLogoIsText() {
++        assertTrue(text("es", "Cadena perpetua", "The Shawshank Redemption", "en", null))
++        assertTrue(text("es-MX", "Sueño de fuga", "The Shawshank Redemption"))
++    }
++
++    @Test
++    fun localLogoWins() = assertFalse(text("es-ES", "Cadena perpetua", "The Shawshank Redemption", "en", "es"))
++
++    @Test
++    fun untranslatedTitleKeepsAnyLogo() = assertFalse(text("es", "Avatar ", "avatar", "en"))
++
++    @Test
++    fun englishAndUnknownTitlesAreUntouched() {
++        assertFalse(text("en", "Spirited Away", "千と千尋の神隠し", "ja"))
++        assertFalse(text("es", null, "Avatar"))
++        assertFalse(text("es", "Avatar", null))
 +    }
 +}
